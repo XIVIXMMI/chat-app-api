@@ -512,6 +512,8 @@ function connectWs() {
       renderOnline();
     } else if (evData.type === "typing") {
       showTyping(evData.user);
+    } else if (evData.type === "error" && evData.code === "rate_limited") {
+      addSystemMsg("You are sending messages too fast.");
     }
   };
 

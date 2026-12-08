@@ -57,6 +57,15 @@ def test_send_message_rejects_blank_content(client):
     assert response.status_code == 422
 
 
+def test_create_room_rejects_duplicate_names(client):
+    assert client.post("/api/rooms", json={"name": "General"}).status_code == 201
+    assert client.post("/api/rooms", json={"name": "General"}).status_code == 409
+    assert client.post("/api/rooms", json={"name": "general"}).status_code == 409
+    # Whitespace collapsing applies before the uniqueness check.
+    assert client.post("/api/rooms", json={"name": "  General  "}).status_code == 409
+    assert client.post("/api/rooms", json={"name": "Other"}).status_code == 201
+
+
 def test_history_is_capped_at_500_messages(client):
     room_id = client.post("/api/rooms", json={"name": "General"}).json()["id"]
     for i in range(501):

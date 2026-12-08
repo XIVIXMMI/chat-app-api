@@ -15,10 +15,17 @@ WebSocket
         server -> {"type": "message",   "message": {...}}
         server -> {"type": "presence",  "user": "...", "online": true|false}
         server -> {"type": "typing",    "user": "..."}
+        server -> {"type": "error",     "code": "rate_limited"}  (to that client only)
 
     `hello` is sent to the newly connected client only; `presence` is
     broadcast to the whole room only on 0→1 / 1→0 connection transitions,
     so extra tabs of the same user stay quiet.
+
+    Each connection is rate limited: a "message" event arriving when that
+    connection already sent RATE_LIMIT_MAX messages within the last
+    RATE_LIMIT_WINDOW seconds is dropped (not stored, not broadcast) and the
+    sender receives a `rate_limited` error. The connection stays open;
+    "typing" events are never rate limited.
 
     The server closes the connection with code 1003 if the client sends
     a payload that is not a JSON object.
@@ -28,6 +35,9 @@ Run with:  uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 from __future__ import annotations
 
+import os
+import time
+from collections import deque
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query
@@ -41,6 +51,11 @@ from .ws import ConnectionManager
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
+# Message rate limit per connection: more than RATE_LIMIT_MAX "message"
+# events within RATE_LIMIT_WINDOW seconds are dropped.
+RATE_LIMIT_MAX = 5
+RATE_LIMIT_WINDOW = 3.0
+
 app = FastAPI(title="Mini Chat", version="1.0.0")
 
 app.add_middleware(
@@ -50,7 +65,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-store = RoomStore()
+store = RoomStore(os.environ.get("MINI_CHAT_DB", "mini_chat.db"))
 manager = ConnectionManager()
 
 
@@ -79,7 +94,10 @@ async def list_rooms() -> list[Room]:
 
 @app.post("/api/rooms", response_model=Room, status_code=201)
 async def create_room(req: CreateRoomRequest) -> Room:
-    room = store.create_room(req.name)
+    try:
+        room = store.create_room(req.name)
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Room name already exists")
     return store.to_room(room)
 
 
@@ -116,6 +134,7 @@ async def websocket_endpoint(ws: WebSocket, room_id: str, user: str = Query(defa
 
     name = " ".join(user.split())[:30] or "Anonymous"
     await manager.connect(room_id, ws)
+    recent = deque()  # monotonic timestamps of this connection's "message" events
     try:
         if store.join(room_id, name):
             await manager.broadcast(room_id, {"type": "presence", "user": name, "online": True})
@@ -138,6 +157,14 @@ async def websocket_endpoint(ws: WebSocket, room_id: str, user: str = Query(defa
                 break
             kind = data.get("type")
             if kind == "message":
+                now = time.monotonic()
+                while recent and now - recent[0] >= RATE_LIMIT_WINDOW:
+                    recent.popleft()
+                if len(recent) >= RATE_LIMIT_MAX:
+                    # Over the limit: drop the message, tell the sender only.
+                    await ws.send_json({"type": "error", "code": "rate_limited"})
+                    continue
+                recent.append(now)
                 content = str(data.get("content", "")).strip()[:2000]
                 if not content:
                     continue

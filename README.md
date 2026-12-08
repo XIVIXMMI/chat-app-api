@@ -41,7 +41,7 @@ with different display names so you can chat with yourself in real time.
 ```
 app/main.py        FastAPI app: REST routes, WebSocket endpoint, serves the UI at /
 app/models.py      Pydantic request/response models
-app/storage.py     Thread-safe in-memory room/message store (500-message cap per room)
+app/storage.py     Thread-safe SQLite-backed room/message store (500-message cap per room)
 app/ws.py          Per-room WebSocket connection manager (accept / disconnect / broadcast)
 static/index.html  The entire frontend: markup + CSS + vanilla JS, one file
 requirements.txt   fastapi, uvicorn[standard]
@@ -55,7 +55,7 @@ REST:
 | ------ | ----------------------------- | -------------------------------------------------- |
 | GET    | `/api/health`                 | Liveness probe                                     |
 | GET    | `/api/rooms`                  | List rooms (name, message count, online count)     |
-| POST   | `/api/rooms`                  | Create a room — body `{"name": "..."}` → 201      |
+| POST   | `/api/rooms`                  | Create a room — body `{"name": "..."}` → 201; 409 if the name already exists (case-insensitive) |
 | GET    | `/api/rooms/{room_id}/messages` | Message history (oldest first)                  |
 | POST   | `/api/rooms/{room_id}/messages` | Store + broadcast a message (body: `user`, `content`) |
 
@@ -67,14 +67,16 @@ WebSocket: `ws://host:port/ws/{room_id}?user=Name`
   - `{"type": "message", "message": {...}}` — broadcast to the whole room
   - `{"type": "presence", "user", "online"}` — broadcast only on 0→1 / 1→0 connection transitions
   - `{"type": "typing", "user"}` — broadcast to the whole room
+  - `{"type": "error", "code": "rate_limited"}` — to the sender only: more than 5 messages within 3 seconds; the extra message is dropped, the connection stays open ("typing" events are not rate limited)
 
 The UI keeps a message-id set so history reloads and live broadcasts never double-render.
 
 ## Notes
 
-- **In-memory storage** — rooms and messages live in process memory and are wiped
-  when the server restarts. Swap `RoomStore` (`app/storage.py`) for a real
-  database if you ever need persistence; everything else stays the same.
+- **Storage** — rooms and messages persist in SQLite: file `mini_chat.db` in the
+  server's working directory (override the path with the `MINI_CHAT_DB` env var).
+  Live presence (who is online) is still in memory and resets when the server
+  restarts.
 - **Trust model** — display names are client-identified (it's a mini demo, not a
   secure product): anyone can join any room under any name.
 - The whole UI is one self-contained file — inspect `static/index.html` for the

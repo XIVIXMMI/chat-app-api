@@ -3,6 +3,8 @@
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from app.main import RATE_LIMIT_MAX
+
 
 def test_unknown_room_closes_with_4404(client):
     with pytest.raises(WebSocketDisconnect) as exc_info:
@@ -125,3 +127,49 @@ def test_bad_payload_broadcasts_offline_presence(client):
             alice.send_text("not json")
             # Alice's handler exits; cleanup must still tell Bob she is offline.
             assert bob.receive_json() == {"type": "presence", "user": "Alice", "online": False}
+
+
+def test_rate_limited_message_is_dropped(client):
+    room_id = client.post("/api/rooms", json={"name": "General"}).json()["id"]
+    with client.websocket_connect(f"/ws/{room_id}?user=Alice") as alice:
+        assert alice.receive_json() == {"type": "presence", "user": "Alice", "online": True}
+        assert alice.receive_json()["type"] == "hello"
+        with client.websocket_connect(f"/ws/{room_id}?user=Bob") as bob:
+            assert bob.receive_json() == {"type": "presence", "user": "Bob", "online": True}
+            assert bob.receive_json()["type"] == "hello"
+            # Alice was told about Bob's join (queued before her message echoes).
+            assert alice.receive_json() == {"type": "presence", "user": "Bob", "online": True}
+            for i in range(RATE_LIMIT_MAX + 1):
+                alice.send_json({"type": "message", "content": f"m{i}"})
+            # Bob must have received exactly RATE_LIMIT_MAX broadcasts.
+            for _ in range(RATE_LIMIT_MAX):
+                assert bob.receive_json()["type"] == "message"
+            # Alice gets the first RATE_LIMIT_MAX echoes, then the error event.
+            for _ in range(RATE_LIMIT_MAX):
+                assert alice.receive_json()["type"] == "message"
+            assert alice.receive_json() == {"type": "error", "code": "rate_limited"}
+            # Probe Bob with a typing event: the dropped message must not
+            # surface there, and the error must not have been broadcast.
+            alice.send_json({"type": "typing"})
+            assert bob.receive_json() == {"type": "typing", "user": "Alice"}
+    # The dropped message must not have been stored either.
+    history = client.get(f"/api/rooms/{room_id}/messages").json()
+    assert len(history) == RATE_LIMIT_MAX
+
+
+def test_typing_is_not_rate_limited(client):
+    room_id = client.post("/api/rooms", json={"name": "General"}).json()["id"]
+    with client.websocket_connect(f"/ws/{room_id}?user=Alice") as alice:
+        assert alice.receive_json() == {"type": "presence", "user": "Alice", "online": True}
+        assert alice.receive_json()["type"] == "hello"
+        with client.websocket_connect(f"/ws/{room_id}?user=Bob") as bob:
+            assert bob.receive_json() == {"type": "presence", "user": "Bob", "online": True}
+            assert bob.receive_json()["type"] == "hello"
+            # Flooding typing events must never trip the message rate limit.
+            for _ in range(RATE_LIMIT_MAX * 2):
+                alice.send_json({"type": "typing"})
+            for _ in range(RATE_LIMIT_MAX * 2):
+                assert bob.receive_json() == {"type": "typing", "user": "Alice"}
+            # And a message still goes through afterwards.
+            alice.send_json({"type": "message", "content": "hi"})
+            assert bob.receive_json()["type"] == "message"
