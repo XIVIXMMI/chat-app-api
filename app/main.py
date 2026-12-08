@@ -20,6 +20,9 @@ WebSocket
     broadcast to the whole room only on 0→1 / 1→0 connection transitions,
     so extra tabs of the same user stay quiet.
 
+    The server closes the connection with code 1003 if the client sends
+    a payload that is not a JSON object.
+
 Run with:  uvicorn app.main:app --host 0.0.0.0 --port 8000
 """
 
@@ -121,7 +124,18 @@ async def websocket_endpoint(ws: WebSocket, room_id: str, user: str = Query(defa
             {"type": "hello", "user": name, "online_users": store.online_users(room_id)}
         )
         while True:
-            data = await ws.receive_json()
+            try:
+                data = await ws.receive_json()
+            except WebSocketDisconnect:
+                raise
+            except Exception:
+                # Undecodable payload: reject the connection.
+                await ws.close(code=1003)
+                break
+            if not isinstance(data, dict):
+                # Valid JSON, but not an object (e.g. [1,2] or "hi").
+                await ws.close(code=1003)
+                break
             kind = data.get("type")
             if kind == "message":
                 content = str(data.get("content", "")).strip()[:2000]

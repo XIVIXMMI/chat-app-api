@@ -37,6 +37,3 @@ class ConnectionManager:
                 dead.append(ws)
         for ws in dead:
             await self.disconnect(room_id, ws)
-
-    def online_count(self, room_id: str) -> int:
-        return len(self._connections.get(room_id, []))
